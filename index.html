@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>タルコフ タスクルート</title>
+<style>
+:root{color-scheme:light dark;--bg:#e6e8e1;--panel:#f7f8f4;--ink:#20251f;--mute:#626a5d;--line:#bcc2b2;--route:#b4470f;--exit:#1f7a4d}
+@media(prefers-color-scheme:dark){:root{--bg:#1a1e19;--panel:#242a22;--ink:#e4e7dc;--mute:#9aa290;--line:#424a3d;--route:#ff9a4d;--exit:#63d69b}}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 system-ui,sans-serif}
+main{display:grid;grid-template-columns:minmax(260px,340px) 1fr;gap:16px;padding:16px}
+@media(max-width:760px){main{grid-template-columns:1fr}}
+h1{font-size:20px;margin:0 0 8px}
+select,input,button{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);padding:6px;width:100%;box-sizing:border-box;margin-bottom:6px}
+#tasks{max-height:55vh;overflow:auto;border-top:1px solid var(--line)}
+#tasks label{display:block;padding:4px 0;border-bottom:1px solid var(--line)}
+#tasks input{width:auto;margin:0 6px 0 0}
+small{color:var(--mute)}
+svg{width:100%;height:65vh;background:var(--panel);border:1px solid var(--line);cursor:crosshair}
+li{margin-bottom:4px}
+</style>
+<main>
+<section>
+<h1>タスクルート</h1>
+<select id="map" aria-label="マップ"></select>
+<input id="q" placeholder="タスク名・トレーダー名で絞り込み">
+<div id="tasks">読み込み中…</div>
+</section>
+<section>
+<select id="exit" aria-label="脱出地点"></select>
+<button id="rot">マップを90°回転</button>
+<div><small>図をクリックするとスポーン位置（S）を指定できます。距離は直線距離で、壁・高低差・敵は考慮しません。</small></div>
+<svg id="svg"></svg>
+<ol id="steps"></ol>
+<div id="other"></div>
+</section>
+</main>
+<script>
+const Z='zones{map{id} position{x y z}}';
+const QUERY=`{
+maps(lang:ja){id name extracts{name faction position{x y z}}}
+tasks(lang:ja){id name trader{name} map{id} objectives{id type description optional maps{id}
+ ...on TaskObjectiveBasic{${Z}} ...on TaskObjectiveMark{${Z}} ...on TaskObjectiveShoot{${Z}}
+ ...on TaskObjectiveItem{${Z}} ...on TaskObjectiveUseItem{${Z}}
+ ...on TaskObjectiveQuestItem{${Z} possibleLocations{map{id} positions{x y z}}}}}}`;
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
+let data,start=null,rot=0,view;
+let picked=new Set();
+try{picked=new Set(JSON.parse(localStorage.getItem('picked'))||[])}catch{}
+
+const points=(o,m)=>[
+ ...(o.zones||[]).filter(z=>z.map?.id===m&&z.position).map(z=>z.position),
+ ...(o.possibleLocations||[]).filter(l=>l.map?.id===m).flatMap(l=>l.positions||[])];
+const onMap=(t,m)=>t.map?.id===m||t.objectives.some(o=>points(o,m).length||o.maps?.some(x=>x.id===m));
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.z-b.z);
+
+// 各目標は候補地点のどれか1つを通ればよい
+function solve(stops,s,e){
+ const len=r=>{let p=s,d=0;for(const n of r){if(p)d+=dist(p,n.p);p=n.p}return d+(e&&p?dist(p,e):0)};
+ let route=[];
+ // 最も安い位置へ順に挿入
+ let left=[...stops];
+ while(left.length){
+  let best;
+  for(const st of left)for(const p of st.c)for(let i=0;i<=route.length;i++){
+   const r=[...route.slice(0,i),{st,p},...route.slice(i)],d=len(r);
+   if(!best||d<best.d)best={r,d,st};
+  }
+  route=best.r;left=left.filter(x=>x!==best.st);
+ }
+ // 区間反転と候補地点の入れ替えで改善
+ for(let again=true;again;){
+  again=false;
+  const tryR=r=>{if(len(r)<len(route)-0.01){route=r;again=true}};
+  for(let i=0;i<route.length;i++){
+   for(let j=i+1;j<route.length;j++)tryR([...route.slice(0,i),...route.slice(i,j+1).reverse(),...route.slice(j+1)]);
+   for(const p of route[i].st.c)tryR(route.map((n,k)=>k===i?{st:n.st,p}:n));
+  }
+ }
+ return{route,total:len(route)};
+}
+
+function list(){
+ const m=$('map').value,q=$('q').value.toLowerCase();
+ const ts=data.tasks.filter(t=>onMap(t,m)&&(t.name+t.trader.name).toLowerCase().includes(q))
+  .sort((a,b)=>picked.has(b.id)-picked.has(a.id)||a.trader.name.localeCompare(b.trader.name));
+ $('tasks').innerHTML=ts.map(t=>`<label><input type="checkbox" value="${t.id}" ${picked.has(t.id)?'checked':''}>${esc(t.name)} <small>${esc(t.trader.name)}</small></label>`).join('')||'該当するタスクがありません';
+}
+
+function draw(){
+ const m=$('map').value,ex=data.maps.find(x=>x.id===m).extracts.filter(x=>x.position);
+ const e=ex[$('exit').value]?.position;
+ const stops=[],other=[];
+ for(const t of data.tasks)if(picked.has(t.id)&&onMap(t,m))for(const o of t.objectives){
+  if(o.maps?.length&&!o.maps.some(x=>x.id===m))continue;
+  const c=points(o,m);
+  const label=`${esc(t.name)}：${esc(o.description)}${o.optional?'（任意）':''}`;
+  c.length?stops.push({c,label}):other.push(label);
+ }
+ const{route,total}=solve(stops,start,e);
+ const R=p=>{let x=-p.x,y=p.z;for(let i=0;i<rot;i++)[x,y]=[-y,x];return[x,y]};
+ const all=[...ex.map(x=>x.position),...stops.flatMap(s=>s.c),...(start?[start]:[])].map(R);
+ if(!all.length){$('svg').innerHTML='';view=null}else{
+  const xs=all.map(a=>a[0]),ys=all.map(a=>a[1]);
+  const x=Math.min(...xs),y=Math.min(...ys),w=Math.max(...xs)-x||100,h=Math.max(...ys)-y||100,u=Math.max(w,h)/60;
+  view=[x-4*u,y-4*u,w+16*u,h+8*u];
+  $('svg').setAttribute('viewBox',view.join(' '));
+  const dot=(p,color,text,r=u)=>{const[a,b]=R(p);return`<circle cx="${a}" cy="${b}" r="${r}" fill="var(${color})"/><text x="${a+r}" y="${b-r}" font-size="${u*1.6}" fill="var(--ink)">${text}</text>`};
+  const path=[start,...route.map(n=>n.p),e].filter(Boolean).map(p=>R(p).join()).join(' ');
+  $('svg').innerHTML=`<polyline points="${path}" fill="none" stroke="var(--route)" stroke-width="${u/3}"/>`
+   +ex.map(z=>dot(z.position,'--exit',esc(z.name),u/2)).join('')
+   +route.map((n,i)=>dot(n.p,'--route',i+1)).join('')+(start?dot(start,'--ink','S'):'');
+ }
+ $('steps').innerHTML=route.map(n=>`<li>${n.st?.label||''}</li>`).join('')+(route.length?`<li>脱出（直線距離の合計 約${Math.round(total)}m）</li>`:'');
+ $('other').innerHTML=other.length?`<b>場所の指定がない目標</b><ul>${other.map(o=>`<li>${o}</li>`).join('')}</ul>`:'';
+}
+
+function changeMap(){
+ start=null;
+ const ex=data.maps.find(x=>x.id===$('map').value).extracts;
+ $('exit').innerHTML='<option value="">脱出地点を選ぶ（任意）</option>'+ex.filter(x=>x.position).map((x,i)=>`<option value="${i}">${esc(x.name)}（${esc(x.faction||'')}）</option>`).join('');
+ list();draw();
+}
+
+$('map').onchange=changeMap;
+$('q').oninput=list;
+$('exit').onchange=draw;
+$('rot').onclick=()=>{rot=(rot+1)%4;draw()};
+$('tasks').onchange=ev=>{
+ ev.target.checked?picked.add(ev.target.value):picked.delete(ev.target.value);
+ try{localStorage.setItem('picked',JSON.stringify([...picked]))}catch{}
+ draw();
+};
+$('svg').onclick=ev=>{
+ if(!view)return;
+ const p=new DOMPoint(ev.clientX,ev.clientY).matrixTransform($('svg').getScreenCTM().inverse());
+ let x=p.x,y=p.y;for(let i=0;i<rot;i++)[x,y]=[y,-x];
+ start={x:-x,z:y};draw();
+};
+
+fetch('https://api.tarkov.dev/graphql',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query:QUERY})})
+.then(r=>r.json()).then(j=>{
+ if(!j.data?.tasks)throw new Error(j.errors?.[0]?.message||'データがありません');
+ data=j.data;
+ $('map').innerHTML=data.maps.map(m=>`<option value="${m.id}">${esc(m.name)}</option>`).join('');
+ changeMap();
+}).catch(e=>$('tasks').textContent='取得に失敗しました。通信を確認して再読み込みしてください。詳細：'+e.message);
+</script>
+</html>
